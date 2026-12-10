@@ -2,11 +2,15 @@ import Foundation
 import AppKit
 import ServiceManagement
 import LocalAuthentication
+import os
+
+/// Reconnect decisions, in Console / `log show --predicate 'subsystem == "io.github.neomis.passage"'`.
+private let log = Logger(subsystem: "io.github.neomis.passage", category: "reconnect")
 
 /// Talks to the privileged helper over its Unix socket.
 enum HelperClient {
     static let socketPath = "/var/run/passage.sock"
-    static let expectedVersion = "7"
+    static let expectedVersion = "9"
 
     struct Failure: Error { let message: String }
 
@@ -90,11 +94,40 @@ final class VPNController: ObservableObject {
         LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
     }
 
+    /// Trying to bring back a connection that dropped by itself.
+    @Published private(set) var reconnecting = false
+    /// The profile being connected, for display.
+    @Published private(set) var connectingID: String?
+    /// Finds a profile by ID; set by the app.
+    var profileLookup: (String) -> Profile? = { _ in nil }
+
+    private var lastConnectedID: String?
+    private var attempts = 0
+    private var stopRequested = false
+    /// From going to sleep until a full wake. Brief background wakes in between are too short to connect in.
+    private var asleep = false
+    private var nextAttempt = Date.distantPast
+    private static let maxAttempts = 20
+
     private var timer: Timer?
     private var ticks = 0
 
     init() {
         checkHelper()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.asleep = true; log.info("going to sleep") }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                // Try again promptly, once Wi-Fi has had a moment to come back.
+                self?.asleep = false
+                log.info("woke up")
+                self?.attempts = 0
+                self?.nextAttempt = Date().addingTimeInterval(3)
+            }
+        }
         refreshStatus()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
@@ -104,7 +137,7 @@ final class VPNController: ObservableObject {
     private func tick() {
         now = Date()
         ticks += 1
-        if ticks % 2 == 0 { refreshStatus() }
+        if ticks % 2 == 0 { refreshStatus(); reconnectIfDropped() }
         if ticks % 30 == 0, helper != .ready { checkHelper() }
     }
 
@@ -129,6 +162,9 @@ final class VPNController: ObservableObject {
             state = .disconnected; return
         }
         state = .connected(id: id, ip: ip, since: Date(timeIntervalSince1970: since))
+        lastConnectedID = id
+        reconnecting = false
+        attempts = 0
     }
 
     private static func interfaceExists(_ name: String) -> Bool {
@@ -147,10 +183,51 @@ final class VPNController: ObservableObject {
         }
     }
 
+    // MARK: reconnecting
+
+    /// The connection the helper says dropped by itself. Disconnecting clears this.
+    private static func droppedID() -> String? {
+        guard let text = try? String(contentsOfFile: "/var/run/passage.dropped", encoding: .utf8) else { return nil }
+        for line in text.split(separator: "\n") where line.hasPrefix("id=") { return String(line.dropFirst(3)) }
+        return nil
+    }
+
+    private func reconnectIfDropped() {
+        guard state == .disconnected, let id = lastConnectedID else { return }
+        guard Self.droppedID() == id else { reconnecting = false; return }
+        guard let profile = profileLookup(id) else { stopReconnecting(); return }
+        if requireTouchID || profile.askPasswordEachTime {
+            log.info("dropped; needs Touch ID or a password, waiting for the user")
+            stopReconnecting("\(profile.name) dropped. Click Connect to reconnect.")
+            return
+        }
+        reconnecting = true
+        guard helper == .ready, !asleep, Date() >= nextAttempt else { return }
+        attempts += 1
+        log.info("reconnect attempt \(self.attempts)")
+        nextAttempt = Date().addingTimeInterval(min(60, 5 * pow(2, Double(min(attempts, 5) - 1))))
+        lastError = nil
+        send(profile, password: "")   // the helper uses the saved secrets
+    }
+
+    /// The Stop button. An attempt already under way is undone when it finishes.
+    func cancelReconnect() {
+        log.info("reconnect stopped by the user")
+        stopRequested = state == .connecting
+        stopReconnecting()
+    }
+
+    private func stopReconnecting(_ message: String? = nil) {
+        reconnecting = false
+        lastConnectedID = nil
+        attempts = 0
+        lastError = message
+    }
+
     // MARK: connect / disconnect
 
     func connect(_ profile: Profile) {
-        lastError = nil
+        stopReconnecting()
         if let first = profile.problems.first { lastError = first; return }
         guard helper == .ready else { lastError = "Install the helper first"; return }
         guard requireTouchID else { startConnect(profile); return }
@@ -179,7 +256,12 @@ final class VPNController: ObservableObject {
             lastError = "Add the IPsec pre-shared key in Settings"; return
         }
 
+        send(profile, password: password)
+    }
+
+    private func send(_ profile: Profile, password: String) {
         state = .connecting
+        connectingID = profile.id
         progress = "Starting…"
         let request = profile.helperRequest(password: password, psk: "")
         Task.detached {
@@ -197,7 +279,7 @@ final class VPNController: ObservableObject {
     }
 
     func disconnect() {
-        lastError = nil
+        stopReconnecting()
         state = .disconnecting
         progress = ""
         Task.detached {
@@ -216,7 +298,29 @@ final class VPNController: ObservableObject {
         state = .disconnected
         progress = ""
         lastError = error
+        // Before refreshStatus, which clears `reconnecting` once connected.
+        if reconnecting { log.info("reconnect result: \(error ?? "connected", privacy: .public)") }
         refreshStatus()
+        if stopRequested {
+            stopRequested = false
+            lastError = nil
+            if connectedID != nil { disconnect() }
+            return
+        }
+        guard reconnecting, let error else { return }
+        // Still offline: keep waiting, however long it takes.
+        if error.contains("no network connection") || error.contains("could not resolve") {
+            attempts = max(0, attempts - 1)
+            nextAttempt = Date().addingTimeInterval(10)
+            lastError = nil
+            return
+        }
+        // Retrying can't fix these, and repeated wrong logins could lock the account.
+        if error.contains("rejected") || error.contains("No saved") || attempts >= Self.maxAttempts {
+            stopReconnecting("Couldn't reconnect: \(error)")
+        } else {
+            lastError = nil
+        }
     }
 
     private static func askPassword(for p: Profile) -> String? {

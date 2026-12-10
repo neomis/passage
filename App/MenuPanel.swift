@@ -19,6 +19,13 @@ struct MenuPanel: View {
                 profilePicker
                 mainButton
             }
+            if vpn.reconnecting {
+                HStack {
+                    Text("The connection dropped. Reconnecting…").font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Stop") { vpn.cancelReconnect() }.controlSize(.small)
+                }
+            }
             if !vpn.progress.isEmpty && vpn.isBusy {
                 Text(vpn.progress).font(.callout).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -139,16 +146,16 @@ struct MenuPanel: View {
         switch vpn.state {
         case .connected: .lit
         case .connecting, .disconnecting: .dim
-        case .disconnected: .off
+        case .disconnected: vpn.reconnecting ? .dim : .off
         }
     }
 
     private var statusTitle: String {
         switch vpn.state {
         case .connected(let id, _, _): "Connected to \(store.profile(id)?.name ?? "VPN")"
-        case .connecting: "Connecting to \(store.selected?.name ?? "VPN")…"
+        case .connecting: "Connecting to \(store.profile(vpn.connectingID ?? "")?.name ?? "VPN")…"
         case .disconnecting: "Disconnecting…"
-        case .disconnected: "Not connected"
+        case .disconnected: vpn.reconnecting ? "Reconnecting…" : "Not connected"
         }
     }
 
@@ -178,7 +185,7 @@ struct MenuBarIcon: View {
         switch vpn.state {
         case .connected: Image(nsImage: LampIcon.image(.lit))
         case .connecting, .disconnecting: Image(nsImage: LampIcon.image(.dim))
-        case .disconnected: Image(nsImage: LampIcon.image(.off))
+        case .disconnected: Image(nsImage: LampIcon.image(vpn.reconnecting ? .dim : .off))
         }
     }
 }

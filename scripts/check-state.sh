@@ -36,6 +36,7 @@ ss_root_owned() {
     [[ $(( 0$(stat -f '%Lp' "$f") & 022 )) == 0 ]] || return 1
   done
 }
+watcher_running() { pgrep -f "$HELPER --watch"; }
 pppd_running() { pgrep -f "pppd file $RUN_DIR/ppp.options"; }
 helper_version() { printf 'cmd=version\n\n' | nc -U -w 5 "$SOCK" 2>/dev/null | sed -n 's/^ok: //p'; }
 route_via() { netstat -rn -f inet | awk -v d="$1" -v i="$2" '$1 == d && $NF == i { found = 1 } END { exit !found }'; }
@@ -82,6 +83,7 @@ check_connected() {
   check "secrets directory $RUN_DIR exists while connected" test -d "$RUN_DIR"
   check "strongSwan (charon) running" charon_running
   check "pppd running" pppd_running
+  check "watcher running" watcher_running
   check "IPv4 settings published to scutil" sc_has "$SC_KEY/IPv4"
 
   local full=no
@@ -105,6 +107,7 @@ check_disconnected() {
   check_not "no lock left behind" test -e "$LOCK_DIR"
   check_not "strongSwan (charon) stopped" charon_running
   check_not "pppd stopped" pppd_running
+  check_not "watcher stopped" watcher_running
   check_not "no routes through a ppp interface" any_route_via_ppp
   check_not "no Passage IPv4 settings in scutil" sc_has "$SC_KEY/IPv4"
   check_not "no Passage DNS settings in scutil" sc_has "$SC_KEY/DNS"

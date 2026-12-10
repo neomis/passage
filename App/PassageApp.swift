@@ -13,6 +13,7 @@ struct PassageApp: App {
                 .onChange(of: vpn.helper) { _, state in
                     if state == .ready { Secrets.migrateFromKeychain(store.profiles) }
                 }
+                .task { vpn.profileLookup = { store.profile($0) } }
                 .task { if vpn.helper == .ready { Secrets.migrateFromKeychain(store.profiles) } }
         }
         .menuBarExtraStyle(.window)

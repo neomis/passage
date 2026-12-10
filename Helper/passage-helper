@@ -21,10 +21,11 @@ set -uo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 022
 
-HELPER_VERSION=7
+HELPER_VERSION=9
 
 RUN_DIR=/var/run/passage                 # root-only, holds secrets while connected
 STATUS_FILE=/var/run/passage.status      # world-readable, no secrets
+DROP_FILE=/var/run/passage.dropped        # which connection dropped by itself (the app reconnects it)
 LOCK_DIR=/var/run/passage.lock
 LOG_DIR=/var/log/passage
 # Saved passwords and pre-shared keys: one root-only file per connection.
@@ -141,19 +142,20 @@ do_down() {
   ifname="$(state_get IFNAME || true)"
   routes="$(state_get ROUTES || true)"
 
+  # Give the Mac its normal network back first; the rest can take a few seconds.
+  if [[ -n "$ifname" ]]; then
+    for r in $routes; do route -q -n delete -net "$r" -interface "$ifname" >/dev/null 2>&1 || true; done
+  fi
+  printf 'remove %s/IPv4\nremove %s/DNS\n' "$SC_KEY" "$SC_KEY" | scutil >/dev/null 2>&1 || true
+
   # Stop pppd and wait until it has exited so the next connection starts clean.
   if [[ -f "$RUN_DIR/pppd.pid" ]]; then kill "$(cat "$RUN_DIR/pppd.pid")" 2>/dev/null || true; fi
   pkill -f "pppd file $RUN_DIR/ppp.options" 2>/dev/null || true
   for _ in $(seq 1 20); do pgrep -f "pppd file $RUN_DIR/ppp.options" >/dev/null || break; sleep 0.5; done
   pkill -9 -f "pppd file $RUN_DIR/ppp.options" 2>/dev/null || true
 
-  if [[ -n "$ifname" ]]; then
-    for r in $routes; do route -q -n delete -net "$r" -interface "$ifname" >/dev/null 2>&1 || true; done
-  fi
-  printf 'remove %s/IPv4\nremove %s/DNS\n' "$SC_KEY" "$SC_KEY" | scutil >/dev/null 2>&1 || true
-
   if [[ -x "$SWANCTL" ]]; then
-    sw --terminate --ike passage --force >/dev/null 2>&1 || true
+    sw --terminate --ike passage --force --timeout 3 >/dev/null 2>&1 || true
   fi
   if [[ -f "$RUN_DIR/charon.pid" ]]; then kill "$(cat "$RUN_DIR/charon.pid")" 2>/dev/null || true; fi
   for _ in $(seq 1 10); do
@@ -167,6 +169,103 @@ do_down() {
 }
 
 fail() { do_down; reply "error: $*"; exit 0; }
+
+# up, down and the watcher change system state: one at a time.
+acquire_lock() {
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    # A lock older than two minutes is left over from a crash.
+    [[ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +2 2>/dev/null)" ]] || return 1
+    rmdir "$LOCK_DIR" 2>/dev/null
+    mkdir "$LOCK_DIR" 2>/dev/null || return 1
+  fi
+  trap 'rmdir "$LOCK_DIR" 2>/dev/null' EXIT
+}
+release_lock() { rmdir "$LOCK_DIR" 2>/dev/null; trap - EXIT; }
+
+# --- watcher --------------------------------------------------------------------
+#
+# do_up starts one watcher per connection. If the tunnel dies (often after sleep),
+# it removes the routes and DNS that would otherwise leave the Mac offline, and
+# notes the drop in DROP_FILE.
+
+watch_log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_DIR/watch.log"; }
+
+sa_installed() { sw --list-sas --ike passage --noblock 2>/dev/null | grep -q INSTALLED; }
+
+# Any DNS answer counts; dig only fails if there was none.
+probe_answers() { dig "@$1" +time=2 +tries=1 . NS >/dev/null 2>&1; }
+
+# Prints a DNS server that is reached through the tunnel and answers, if any.
+find_probe() { # find_probe <ifname>
+  local ip
+  for ip in $(state_get DNS); do
+    [[ "$(route -n get "$ip" 2>/dev/null | awk '/interface:/{print $2}')" == "$1" ]] || continue
+    probe_answers "$ip" && { echo "$ip"; return; }
+  done
+}
+
+# Six failed tries in a row, about 25 s awake, before calling the tunnel dead.
+# While the lid is closed the Mac wakes for a few seconds at a time; if it slept
+# again mid-check, start over, so a tunnel isn't judged in those brief wakes.
+alive_after_wake() { # alive_after_wake <ipsec 0|1> <probe ip or empty>
+  local fails=0 t
+  while (( fails < 6 )); do
+    t=$SECONDS
+    if [[ "$1" != 1 ]] || sa_installed; then
+      [[ -z "$2" ]] && return 0   # nothing to probe: pppd's echo checks decide
+      probe_answers "$2" && return 0
+    fi
+    sleep 2   # Wi-Fi may still be coming back
+    if (( SECONDS - t > 10 )); then fails=0; else (( ++fails )); fi
+  done
+  return 1
+}
+
+do_watch() { # do_watch <pppd pid>
+  local pid="$1" cur="" ifname ipsec probe id why="" last n=0 missing=0
+  ifname="$(state_get IFNAME)"; ipsec="$(state_get IPSEC)"
+  sleep 3
+  probe="$(find_probe "$ifname")"
+  watch_log "watching $ifname (pppd $pid, probe ${probe:-none})"
+  last=$SECONDS
+  while :; do
+    sleep 2
+    # Disconnected or replaced by a newer connection: nothing left to watch.
+    cur=""; { read -r cur < "$RUN_DIR/pppd.pid"; } 2>/dev/null
+    [[ "$cur" == "$pid" ]] || return 0
+
+    if ! kill -0 "$pid" 2>/dev/null; then
+      why="pppd exited"
+    elif (( SECONDS - last > 10 )); then   # the clock jumped: the Mac slept
+      watch_log "woke after $((SECONDS - last))s"
+      if alive_after_wake "$ipsec" "$probe"; then watch_log "tunnel still works"
+      else why="no answer after wake"; fi
+    elif (( ++n % 5 == 0 )); then
+      if ! ifconfig "$ifname" >/dev/null 2>&1; then why="$ifname is gone"
+      elif [[ "$ipsec" != 1 ]] || sa_installed; then missing=0
+      elif (( ++missing >= 2 )); then why="IPsec session is gone"; fi
+    fi
+    last=$SECONDS
+    [[ -n "$why" ]] || continue
+
+    acquire_lock || { last=$SECONDS; continue; }   # busy: look again
+    cur=""; { read -r cur < "$RUN_DIR/pppd.pid"; } 2>/dev/null
+    [[ "$cur" == "$pid" ]] || { release_lock; return 0; }
+
+    watch_log "dropped: $why"
+    { echo "IPsec sessions:"; sw --list-sas 2>&1
+      echo "Route to server:"; route -n get "$(state_get SERVER_IP)" 2>&1; } >> "$LOG_DIR/watch.log"
+    local f
+    for f in charon ppp; do cp "$LOG_DIR/$f.log" "$LOG_DIR/$f.dropped.log" 2>/dev/null; done
+    id="$(awk -F= '/^id=/{print $2}' "$STATUS_FILE" 2>/dev/null)"
+    do_down
+    umask 022
+    printf 'id=%s\nat=%s\n' "$id" "$(date +%s)" > "$DROP_FILE"
+    watch_log "cleaned up"
+    release_lock
+    return 0
+  done
+}
 
 # --- saved secrets -------------------------------------------------------------
 #
@@ -262,28 +361,37 @@ do_up() {
     [[ -x "$CHARON" && -x "$SWANCTL" ]] || fail "Passage's strongSwan is missing. Reinstall the helper from the Passage menu."
     [[ -n "$R_psk" ]] || fail "No saved pre-shared key for this connection. Enter it in Settings."
   fi
-  is_connected && fail "already connected"
+  is_connected && { reply "error: already connected"; exit 0; }   # (not fail: that disconnects)
 
-  local server_ip orig_gw
-  if [[ "$R_gateway" =~ $RE_IPV4 ]]; then server_ip="$R_gateway"
-  else server_ip="$(dig +short +time=3 +tries=2 "$R_gateway" | grep -E "$RE_IPV4" | head -1)"; fi
-  [[ -n "$server_ip" ]] || fail "could not resolve $R_gateway"
-  orig_gw="$(route -n get default 2>/dev/null | awk '/gateway:/{print $2}')"
+  # Clear anything left from a previous connection before using the network: its
+  # routes and DNS would break the lookup below. macOS may need a moment to switch back.
+  do_down
+  local server_ip="" orig_gw="" f
+  for _ in 1 2 3 4 5; do
+    # Not the dead tunnel, which macOS may still list for a moment.
+    orig_gw="$(route -n get default 2>/dev/null | awk '/gateway:/{g=$2} /interface:/{i=$2} END{if (i !~ /^ppp/) print g}')"
+    if [[ "$R_gateway" =~ $RE_IPV4 ]]; then server_ip="$R_gateway"
+    else server_ip="$(dig +short +time=2 +tries=1 "$R_gateway" | grep -E "$RE_IPV4" | head -1)"; fi
+    [[ -n "$orig_gw" && -n "$server_ip" ]] && break
+    sleep 1
+  done
   [[ -n "$orig_gw" ]] || fail "no network connection"
+  [[ -n "$server_ip" ]] || fail "could not resolve $R_gateway"
   info "Server $R_gateway ($server_ip)"
 
-  do_down   # clear anything left from a previous connection
-
   mkdir -p "$LOG_DIR"; chmod 755 "$LOG_DIR"
-  rm -f "$LOG_DIR"/*.log.old
   for f in charon.log ppp.log charon-startup.log pppd-startup.log; do
-    rm -f "$LOG_DIR/$f"; install -m 644 /dev/null "$LOG_DIR/$f"
+    [[ -f "$LOG_DIR/$f" ]] && mv -f "$LOG_DIR/$f" "$LOG_DIR/$f.old"
+    install -m 644 /dev/null "$LOG_DIR/$f"
   done
+  if [[ ! -f "$LOG_DIR/watch.log" || "$(stat -f %z "$LOG_DIR/watch.log")" -gt 200000 ]]; then
+    install -m 644 /dev/null "$LOG_DIR/watch.log"
+  fi
 
   mkdir -p "$RUN_DIR"; chmod 700 "$RUN_DIR"
   umask 077
 
-  printf 'SERVER_IP=%s\nORIG_GW=%s\n' "$server_ip" "$orig_gw" > "$RUN_DIR/state"
+  printf 'SERVER_IP=%s\nORIG_GW=%s\nIPSEC=%s\n' "$server_ip" "$orig_gw" "$R_ipsec" > "$RUN_DIR/state"
   route -q -n add -host "$server_ip" "$orig_gw" >/dev/null 2>&1 || true
 
   # 1) IPsec (strongSwan)
@@ -313,6 +421,7 @@ charon {
     passage {
       path = $LOG_DIR/charon.log
       time_format = %H:%M:%S
+      flush_line = yes
       default = 1
       ike = 2
       cfg = 2
@@ -402,7 +511,7 @@ EOF
     [[ "$R_vj" == 1 ]]     || echo "novj"
     [[ "$R_pcomp" == 1 ]]  || echo "nopcomp"
     [[ "$R_accomp" == 1 ]] || echo "noaccomp"
-    if [[ "$R_echo" == 1 ]]; then echo "lcp-echo-interval 30"; echo "lcp-echo-failure 4"; fi
+    if [[ "$R_echo" == 1 ]]; then echo "lcp-echo-interval 10"; echo "lcp-echo-failure 3"; fi
     echo "mtu $R_mtu"
     echo "mru $R_mru"
     echo "noipdefault"
@@ -464,6 +573,7 @@ EOF
     dns="$(awk '/primary   DNS address|secondary DNS address/{print $NF}' "$LOG_DIR/ppp.log" | grep -E "$RE_IPV4" | sort -u | tr '\n' ' ')"
   fi
   dns="$dns ${R_dns//,/ }"
+  echo "DNS=$dns" >> "$RUN_DIR/state"
   {
     echo "d.init"
     echo "d.add Addresses * $local_ip"
@@ -486,11 +596,22 @@ EOF
   umask 022
   printf 'id=%s\nifname=%s\nip=%s\nsince=%s\n' "$R_id" "$ifname" "$local_ip" "$(date +%s)" > "$STATUS_FILE"
   chmod 644 "$STATUS_FILE"
+  rm -f "$DROP_FILE"
+
+  # Detached from the socket, or the app would wait for it.
+  /bin/bash "${BASH_SOURCE[0]}" --watch "$ppp_pid" </dev/null >/dev/null 2>&1 &
 
   reply "ok: connected $ifname $local_ip"
 }
 
 # --- main ---------------------------------------------------------------------
+
+# Started by do_up, never by a client: launchd passes no arguments.
+if [[ "${1:-}" == --watch ]]; then
+  [[ $EUID -eq 0 && "${2:-}" =~ $RE_NUM ]] || exit 1
+  do_watch "$2"
+  exit 0
+fi
 
 read_request
 
@@ -505,18 +626,9 @@ case "$R_cmd" in
   secrets-*) do_secrets; exit 0 ;;
 esac
 
-# up/down change system state: one at a time.
-if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-  # A lock older than two minutes is left over from a crash.
-  if [[ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +2 2>/dev/null)" ]]; then
-    rmdir "$LOCK_DIR" 2>/dev/null; mkdir "$LOCK_DIR" 2>/dev/null || { reply "error: busy"; exit 0; }
-  else
-    reply "error: another connect/disconnect is in progress"; exit 0
-  fi
-fi
-trap 'rmdir "$LOCK_DIR" 2>/dev/null' EXIT
+acquire_lock || { reply "error: another connect/disconnect is in progress"; exit 0; }
 
 case "$R_cmd" in
   up)   do_up ;;
-  down) do_down; reply "ok: disconnected" ;;
+  down) do_down; rm -f "$DROP_FILE"; reply "ok: disconnected" ;;
 esac

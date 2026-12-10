@@ -18,6 +18,7 @@ The built-in macOS L2TP client doesn't let you choose IPsec algorithms. Linux us
   - **IPv4:** send all traffic or split tunnel with routes, DNS servers, search domains
 - One-click **Cisco Meraki preset**
 - Optional **Touch ID** check before connecting
+- Reconnects by itself after sleep or a dropped connection
 - Open at login
 
 Not supported yet: certificate (TLS) authentication for the user or machine, IPv6.
@@ -100,7 +101,8 @@ Passage.app ──(Unix socket, your user only)──▶ passage-helper (root, l
 - Each saved secret is tied to the gateway and username it was saved with, and the helper only uses it for that server. Change either and Passage asks for the password again. This keeps other programs running as you from sending your password to a different server through the helper.
 - Why not the Keychain: for apps without an Apple developer Team ID, macOS ties Keychain access to each exact build, so every update would ask for your password again.
 - While connected, the secrets are also in root-only files under `/var/run/passage`, which are deleted when you disconnect.
-- Logs: `/var/log/passage/` (Settings → Logs).
+- While connected, the helper watches the tunnel and checks it when the Mac wakes. If the tunnel dies, the helper removes its routes and DNS so the Mac stays online, and the app reconnects with the saved password. **Until it reconnects, traffic goes over your normal network, outside the VPN.** If the connection needs Touch ID or asks for the password each time, Passage waits for you to click Connect.
+- Logs: `/var/log/passage/` (Settings → Logs). `watch.log` records drops, and the `*.dropped.log` files keep the logs of the last connection that dropped.
 
 ## Testing
 
